@@ -37,7 +37,8 @@ class AuthenticationError(ManageProductsError):
 class AccountChoiceError(AuthenticationError):
     """The login has several matching accounts and the right one is not ours to guess."""
 
-    advice = "Set ACCOUNT_NAME and ACCOUNT_MARKETPLACE in .env exactly as Amazon's list shows them"
+    advice = ("Set ACCOUNT_NAME and ACCOUNT_MARKETPLACE in .env exactly as Amazon's list shows them. "
+              "If they are right, sign in again with --login and choose that account")
 
 
 class NavigationError(ManageProductsError):

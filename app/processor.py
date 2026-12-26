@@ -61,7 +61,11 @@ FEE_COLUMNS: dict[str, str] = {
     "estimated_total_fees": "totalFee.amount",
     "estimated_fba_fees": "fbaFee.amount",
 }
-ALL_COLUMNS: tuple[str, ...] = (*COLUMNS, *FEE_COLUMNS)
+#: Amazon's own grouping, Active or Inactive.  The total at the top of the page
+#: counts these two; bundles, missing offers and incomplete listings have none.
+GROUP_COLUMN = "listing_group"
+GROUPS = ("Active", "Inactive")
+ALL_COLUMNS: tuple[str, ...] = (*COLUMNS, *FEE_COLUMNS, GROUP_COLUMN)
 _MONEY = ("price", "sale_price", "business_price", "min_price", "max_price",
           "featured_offer_price", "featured_offer_shipping", "lowest_price",
           "lowest_price_shipping", "competitive_price", "sales_last_30_days")
@@ -88,7 +92,7 @@ def to_row(listing: dict[str, Any]) -> dict[str, Any]:
     for column in _WHOLE:
         number = _number(column, row[column])
         row[column] = None if number is None else int(number)
-    row.update(dict.fromkeys(FEE_COLUMNS))
+    row.update(dict.fromkeys((*FEE_COLUMNS, GROUP_COLUMN)))
     return row
 
 

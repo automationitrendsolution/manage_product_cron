@@ -53,6 +53,16 @@
     "div.a-alert-error .a-alert-content",
     "[role='alert'] .a-alert-content"
   ],
+  "_note_otp_delivery": "The page /ap/mfa/new-otp (seen in the server log on 2026-12-26). Its markup is UNVERIFIED.",
+  "otp_delivery_option": [
+    "input[type='radio'][name='otpDeviceContext']",
+    "form input[type='radio']"
+  ],
+  "otp_delivery_submit": [
+    "#auth-send-code",
+    "form input[type='submit']",
+    "form button[type='submit']"
+  ],
   "otp_input": [
     "#auth-mfa-otpcode",
     "input[name='otpCode']",
@@ -65,6 +75,10 @@
   "otp_submit_button": [
     "#auth-signin-button",
     "input[name='mfaSubmit']"
+  ],
+  "_note_account_header": "VERIFIED on the live page 2026-12-26. Its text is two lines: account, marketplace.",
+  "account_header": [
+    ".dropdown-account-switcher-header-label"
   ],
   "account_picker_marker": [
     "text=/Select an account/i",

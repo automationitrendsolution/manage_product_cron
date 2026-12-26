@@ -35,6 +35,9 @@ _SETTLE_MS = 15_000
 _MAX_OTP_ATTEMPTS = 3
 #: Amazon's sign-in and challenge pages.
 _SIGNIN_PATHS = ("/ap/signin", "/ap/mfa", "/ap/cvf", "/ap/challenge")
+#: Where Amazon asks how to send the code, before it asks for the code.
+_CODE_DELIVERY_PATH = "/ap/mfa/new-otp"
+_LABEL_JS = """e => ((e.labels && e.labels[0]) || e.closest('label') || e.parentElement).innerText"""
 _CHALLENGE_PATHS = ("/ap/mfa", "/ap/cvf", "/ap/challenge")
 
 
@@ -96,6 +99,7 @@ def sign_in_interactive(
         email = config.amazon_email or prompt("Seller Central email: ").strip()
         password = config.amazon_password or secret_prompt("Password (not shown, not stored): ")
         _submit_credentials(session, page, selectors, email, password)
+    _choose_code_delivery(session, selectors, prompt=prompt, announce=announce)
     _answer_otp_if_asked(session, selectors, prompt=prompt, announce=announce)
     logger.debug("Interactive sign-in finished; now at %s", safe_url(page.url))
 
@@ -134,6 +138,51 @@ def _submit_credentials(
     submit.click()
     _settle(page)
     _assert_credentials_accepted(session, page, selectors)
+
+
+def _choose_code_delivery(
+    session: BrowserSession,
+    selectors: Selectors,
+    *,
+    prompt: Callable[[str], str],
+    announce: Callable[[str], None],
+) -> None:
+    """Amazon's "where should we send the code" page: the person picks."""
+    page = session.page
+    if _CODE_DELIVERY_PATH not in page.url.split("?", 1)[0].lower():
+        return
+    if selectors.present(page, "otp_input", timeout_ms=1_000):
+        return
+    options = selectors.all(page, "otp_delivery_option")
+    if not options:
+        details = session.capture_failure("otp-delivery-options-missing")
+        raise AuthenticationError(
+            "Amazon asks where to send the code, but its options could not be read "
+            f"('otp_delivery_option'; screenshot: {details.get('screenshot', 'none')})."
+        )
+    announce("\n" + "=" * 72)
+    announce("Amazon asks how you want to receive the verification code:")
+    for number, option in enumerate(options, start=1):
+        label = " ".join(str(option.evaluate(_LABEL_JS)).split())
+        announce(f"  {number}. {label or '(no text)'}")
+    announce("=" * 72)
+    while True:
+        try:
+            answer = prompt(f"  Type a number (1-{len(options)}) and press Enter: ").strip()
+        except EOFError as exc:
+            raise AuthenticationError(
+                "No terminal input is available. Run --login from an interactive shell."
+            ) from exc
+        if answer.isdecimal() and 1 <= int(answer) <= len(options):
+            break
+    # The visible circle is drawn over the real radio button.
+    options[int(answer) - 1].check(force=True)
+    button = selectors.find(page, "otp_delivery_submit", timeout_ms=4_000)
+    if button is None:
+        session.capture_failure("otp-delivery-submit-missing")
+        raise AuthenticationError("Found no button to send the code ('otp_delivery_submit').")
+    button.click()
+    _settle(page)
 
 
 def _answer_otp_if_asked(

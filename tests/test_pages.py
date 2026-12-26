@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import csv
+from functools import partial
 from urllib.parse import urlsplit
 
 import pytest
@@ -11,6 +12,7 @@ from sqlalchemy import create_engine, text
 
 import run
 from app import main as commands
+from app.auth import sign_in_interactive
 from app.browser import BrowserSession
 from app.config import load_settings
 from app.database import ProductRepository
@@ -27,6 +29,8 @@ fetch('/revenuecalculator/getbatchfeesamount', {method: 'POST',
   body: JSON.stringify({feesAmountRequestList: [{mSku: 'A', clientId: 'NGS'}]})});
 ask({query: '{ listingsV2 }', variables: {pagination: {from: q.get('pageIndex') * 20, size: 20}, sortRequest: {}}});
 </script></body></html>"""
+HEADER = """<div class=dropdown-account-switcher-header-label><span style=display:block>%s</span>
+<span style=display:block>United States</span></div>"""
 SIGN_IN = "<html><form name=signIn><input id=ap_email name=email></form></html>"
 PICKER = """<html><h1>Select an account</h1><div onclick="go.disabled=false">United States</div>
 <div>Canada</div><button id=go disabled onclick="location='/picked'">Select account</button></html>"""
@@ -52,9 +56,13 @@ class Fake:
         self.children = {"P": ["P1", "P2", "P3"]}
         self.extra = 0  # how many more products Amazon claims to have
         self.fees_fail = False
+        self.groups = {"Active": ["A", "P1", "P2"], "Inactive": ["C"]}
+        self.group_extra = 0
         self.html = PAGE
         self.failures = {}  # position -> how many times it answers with an error
         self.loads = []
+        self.pages = {}
+        self.queries = []
 
     def answer(self, route, request):
         parts = urlsplit(request.url)
@@ -80,6 +88,13 @@ class Fake:
                 return route.fulfill(json={"data": {"listingsV2": {
                     "listings": [make_listing(s) for s in skus[start:start + size]],
                     "count": len(skus) + self.extra}}})
+            status = [f["values"] for f in variables.get("multiSelectFilters", [])
+                      if f["key"] == "LISTING_STATUS"]
+            if status:
+                skus = self.groups[status[0][0]]
+                return route.fulfill(json={"data": {"listingsV2": {
+                    "listings": [make_listing(s) for s in skus[start:start + size]],
+                    "count": len(skus) + self.group_extra}}})
             if size == 20:  # the page's own first request
                 return route.fulfill(json=self._list(self.skus[start:start + size]))
             self.loads.append(start)
@@ -89,8 +104,9 @@ class Fake:
             return route.fulfill(json=self._list(self.skus[start:start + size]))
         if parts.path == "/picked":
             self.picked = parts.query
-            self.html = PAGE
-        body = self.html if parts.path == PATH else "<html>ok</html>"
+            self.html = PAGE + HEADER % (parts.query or "Econour")
+        self.queries.append(parts.query)
+        body = self.html if parts.path == PATH else self.pages.get(parts.path, "<html>ok</html>")
         if body.startswith("/"):
             body = f"<script>location.replace('{body}')</script>"
         return route.fulfill(body=body, content_type="text/html")
@@ -131,6 +147,13 @@ def test_every_product_and_variation_is_read(amazon, settings):
     assert amazon.loads == [0, 2, ("P", 0), ("P", 2)]
     assert [r["estimated_total_fees"] for r in rows] == ["9.63", "9.63", "", "9.63", "9.63", "9.63"]
     assert rows[0]["estimated_fba_fees"] == "3.63"
+    assert [r["listing_group"] for r in rows] == ["Active", "", "Inactive", "Active", "Active", ""]
+
+
+def test_products_are_kept_when_a_group_shifts(amazon, settings):
+    amazon.group_extra = 1
+    lines = dict(commands.dry_run(settings))
+    assert lines["On page"] == "4 (3 Active + 1 Inactive)" and lines["Products"].startswith("6,")
 
 
 def test_products_are_kept_when_fees_fail(amazon, settings):
@@ -213,6 +236,18 @@ def test_the_named_account_is_picked(amazon, monkeypatch, account):
     assert amazon.picked == account
 
 
+@pytest.mark.parametrize(("header", "error"), [(HEADER % "Mr.cotton", AccountChoiceError),
+                                               ("", NavigationError)])
+def test_another_or_unknown_open_account_is_refused(amazon, monkeypatch, header, error):
+    monkeypatch.setenv("ACCOUNT_NAME", "Econour")
+    monkeypatch.setattr("app.products_page.ACCOUNT_HEADER_MS", 500)
+    settings = load_settings()
+    settings.ensure_directories()
+    amazon.html = PAGE + header
+    with pytest.raises(error):
+        commands.check_session(settings)
+
+
 def test_an_unknown_account_is_never_replaced(amazon, monkeypatch):
     monkeypatch.setenv("ACCOUNT_NAME", "Other")
     settings = load_settings()
@@ -227,6 +262,56 @@ def test_another_page_is_an_error(amazon, settings):
     amazon.html = "/home"
     with pytest.raises(NavigationError, match="Manage Products"):
         commands.check_session(settings)
+
+
+def test_login_says_which_page_stopped_it(amazon, monkeypatch):
+    monkeypatch.setenv("AMAZON_EMAIL", "a@example.com")
+    monkeypatch.setenv("AMAZON_PASSWORD", "hunter2")
+    settings = load_settings()
+    settings.ensure_directories()
+    amazon.html = """<html><title>Approve the notification</title><form name=signIn
+        onsubmit="return false"><input id=ap_password type=password name=password>
+        <input id=signInSubmit type=submit></form></html>"""
+    with pytest.raises(AuthenticationError, match="stopped at 'Approve the notification'"):
+        commands.login(settings, headed=False)
+    assert list(settings.screenshot_dir.glob("*signin-unfinished.png"))
+
+
+def test_login_lets_the_person_choose_where_the_code_goes(amazon, monkeypatch, capsys):
+    monkeypatch.setenv("AMAZON_EMAIL", "a@example.com")
+    monkeypatch.setenv("AMAZON_PASSWORD", "hunter2")
+    settings = load_settings()
+    settings.ensure_directories()
+    amazon.html = """<html><form name=signIn action=/ap/mfa/new-otp><input id=ap_password
+        type=password name=password><input id=signInSubmit type=submit></form></html>"""
+    amazon.pages = {
+        "/ap/mfa/new-otp": """<html><form action=/ap/mfa>
+            <label><input type=radio name=otpDeviceContext value=sms checked> Text 12</label>
+            <label><input type=radio name=otpDeviceContext value=app> Authenticator app</label>
+            <input id=auth-send-code type=submit></form></html>""",
+        "/ap/mfa": """<html><form action=/picked><input id=auth-mfa-otpcode name=otpCode>
+            <input id=auth-signin-button type=submit></form></html>"""}
+    answers = iter(["9", "2", "123 456"])
+    monkeypatch.setattr("app.main.sign_in_interactive",
+                        partial(sign_in_interactive, prompt=lambda _text: next(answers)))
+    commands.login(settings, headed=False)
+    assert "2. Authenticator app" in capsys.readouterr().out
+    assert "otpDeviceContext=app" in amazon.queries and "otpCode=123456" in amazon.queries
+
+
+def test_login_handles_a_late_redirect_to_sign_in(amazon, settings, monkeypatch):
+    amazon.html = "<html>loading</html>"
+    calls = []
+
+    def later(*_args):
+        calls.append(1)
+        amazon.html = PAGE
+
+    answers = iter([False, True, False, False])
+    monkeypatch.setattr("app.main.is_showing_sign_in", lambda *_a: next(answers))
+    monkeypatch.setattr("app.main.sign_in_interactive", later)
+    commands.login(settings, headed=False)
+    assert calls == [1]
 
 
 def test_login_records_the_time(amazon, settings, monkeypatch):

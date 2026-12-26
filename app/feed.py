@@ -88,11 +88,12 @@ class FeedListener:
         raise NavigationError(f"Amazon did not send the product list within {ARRIVAL_SECONDS}s.")
 
     def ask(self, original: Request, start: int, size: int,
-            parent_sku: str | None = None) -> tuple[list[dict[str, Any]], int]:
+            parent_sku: str | None = None, group: str | None = None) -> tuple[list[dict[str, Any]], int]:
         """Listings from position ``start``, and how many there are in total.
 
         Repeats the page's own (read-only) list request from inside the page
-        with another position; for ``parent_sku``, as expanding that parent does.
+        with another position; for ``parent_sku``, as expanding that parent does;
+        for ``group``, as choosing that listing status in the page's filter does.
         """
         body = dict(original.post_data_json)
         variables = {**body["variables"], "pagination": {"from": start, "size": size}}
@@ -103,6 +104,10 @@ class FeedListener:
                 {"key": "LISTING_STATUS", "values": ["All"]},
                 {"key": "FULFILLMENT", "values": ["AllChannels"]}]
             variables["parentRecords"] = [base64.b64encode(parent_sku.encode()).decode()]
+        if group is not None:
+            variables["multiSelectFilters"] = [
+                {"key": "LISTING_STATUS", "values": [group]},
+                {"key": "FULFILLMENT", "values": ["AllChannels"]}]
         body["variables"] = variables
         status, answer = self._repeat(original, body)
         return _unpack(answer, status)

@@ -16,7 +16,7 @@ from .account_picker import AccountPicker
 from .auth import is_showing_sign_in, is_sign_in_url, sign_in
 from .browser import BrowserSession, safe_url
 from .config import Settings
-from .exceptions import AuthenticationError, NavigationError
+from .exceptions import AccountChoiceError, AuthenticationError, NavigationError
 from .logging_config import get_logger
 from .selectors import Selectors
 
@@ -24,6 +24,8 @@ logger = get_logger("products-page")
 
 #: How long Amazon's sign-in redirects may take to bounce back.
 REDIRECT_SETTLE_SECONDS = 30
+#: How long the header may take to show which account is open.
+ACCOUNT_HEADER_MS = 30_000
 
 _LOGIN_HINT = "Sign in by hand: uv run python run.py --login"
 
@@ -85,6 +87,7 @@ class ProductsPage:
                 )
 
         self._assert_on_products_page()
+        self._assert_right_account()
         logger.info("Signed in; the Manage Products page is open (%s)", state.value)
         return state
 
@@ -104,6 +107,23 @@ class ProductsPage:
             raise NavigationError(
                 f"Expected the Manage Products page but Seller Central opened "
                 f"{safe_url(self.page.url)}. Check that this user can view Manage Products."
+            )
+
+    def _assert_right_account(self) -> None:
+        """Amazon may remember another account; never read that one as ours."""
+        wanted = self.settings.account_name
+        if not wanted:
+            return
+        header = self.sel.find(self.page, "account_header", timeout_ms=ACCOUNT_HEADER_MS)
+        if header is None:
+            self.session.capture_failure("account-unknown")
+            raise NavigationError("Could not see which account is open ('account_header').")
+        shown = [line.strip() for line in header.inner_text().splitlines() if line.strip()]
+        if shown != [wanted, self.settings.account_marketplace]:
+            self.session.capture_failure("wrong-account")
+            raise AccountChoiceError(
+                f"The open account is {' > '.join(shown)}, not {wanted} > "
+                f"{self.settings.account_marketplace}, so nothing was read."
             )
 
     def goto(self, index: int = 0) -> None:

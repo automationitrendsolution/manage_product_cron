@@ -20,7 +20,7 @@ from .exceptions import (
 from .feed import FeedListener
 from .inspector import save_page, wait_until_stable
 from .logging_config import IST, get_logger
-from .processor import ALL_COLUMNS, add_fees, to_row
+from .processor import ALL_COLUMNS, GROUP_COLUMN, GROUPS, add_fees, to_row
 from .products_page import ProductsPage
 from .selectors import Selectors
 from .timeutils import file_stamp, now_utc
@@ -119,8 +119,27 @@ class _Reader:
             if number % 20 == 0 or number == len(parents):
                 logger.info("Parent %d of %d: %d products so far", number, len(parents),
                             len(products))
+        if complete:
+            self._add_groups(products)
         self._add_fees(list(products.values()))
         return list(products.values()), complete
+
+    def _add_groups(self, products: dict[str, Row]) -> None:
+        """Mark what Amazon counts as Active and Inactive."""
+        for group in GROUPS:
+            logger.info("Reading which products Amazon counts as %s", group)
+            found: dict[str, Row] = {}
+            for attempt in (1, 2):
+                try:
+                    self._read_all(found, None, None, group)
+                    break
+                except IncompleteDataError as exc:
+                    # Statuses change all day, so a list can shift while it is read.
+                    if attempt == 2:
+                        logger.warning("listing_group is blank for a few products: %s",
+                                       str(exc).replace(" Nothing was saved.", ""))
+            for sku in found.keys() & products.keys():
+                products[sku][GROUP_COLUMN] = group
 
     def _add_fees(self, rows: list[Row]) -> None:
         """Estimated fees.  A failure leaves them blank: it is no reason to lose the day."""
@@ -162,15 +181,16 @@ class _Reader:
         return None
 
     def _read_all(
-        self, products: dict[str, Row], parent: str | None, max_pages: int | None
+        self, products: dict[str, Row], parent: str | None, max_pages: int | None,
+        group: str | None = None,
     ) -> tuple[int, bool]:
         """Fill ``products`` with one list.  Returns Amazon's total and if all was read."""
-        what = f"variations of {parent}" if parent else "products"
+        what = f"variations of {parent}" if parent else f"{group} products" if group else "products"
         index, total = 0, 1
         while index * PAGE_SIZE < total:
             if max_pages is not None and index >= max_pages:
                 return total, False
-            rows, total = self._ask(index * PAGE_SIZE, parent)
+            rows, total = self._ask(index * PAGE_SIZE, parent, group)
             if not rows and total:
                 raise IncompleteDataError(f"Amazon says there are {total} {what} but sent none "
                                           f"after {len(products)}. Nothing was saved.")
@@ -181,21 +201,21 @@ class _Reader:
                             len(products))
         if len(products) < total:
             # The list moves when a product is added meanwhile; the newest come first.
-            rows, total = self._ask(0, parent)
+            rows, total = self._ask(0, parent, group)
             products.update((row["sku"], row) for row in rows)
         if len(products) < total:
             raise IncompleteDataError(f"Amazon says there are {total} {what} but only "
                                       f"{len(products)} were read. Nothing was saved.")
         return total, True
 
-    def _ask(self, start: int, parent: str | None) -> tuple[list[Row], int]:
+    def _ask(self, start: int, parent: str | None, group: str | None = None) -> tuple[list[Row], int]:
         for attempt in range(1, ASK_ATTEMPTS + 1):
             try:
                 if self.original is None:
                     self.listener.clear()
                     self.page.open()
                     self.original = self.listener.wait_for_list()
-                listings, total = self.listener.ask(self.original, start, PAGE_SIZE, parent)
+                listings, total = self.listener.ask(self.original, start, PAGE_SIZE, parent, group)
                 return [to_row(listing) for listing in listings], total
             except ManageProductsError as exc:
                 if not exc.transient or attempt == ASK_ATTEMPTS:
@@ -209,7 +229,10 @@ class _Reader:
 def _describe(rows: list[Row]) -> list[tuple[str, str]]:
     statuses = Counter(row["status_text"] or row["status"] for row in rows)
     variations = sum(row["parent_sku"] is not None for row in rows)
+    groups = Counter(row[GROUP_COLUMN] for row in rows)
+    counted = [f"{groups[name]} {name}" for name in GROUPS]
     return [("Products", f"{len(rows)}, of which {variations} are variations of a parent"),
+            ("On page", f"{sum(groups[name] for name in GROUPS)} ({' + '.join(counted)})"),
             ("Fees", f"{sum(row['estimated_total_fees'] is not None for row in rows)} products have a fee estimate"),
             ("Status", ", ".join(f"{name} {n}" for name, n in statuses.most_common()))]
 
@@ -247,12 +270,29 @@ def login(settings: Settings, *, headed: bool) -> None:
                 raise AuthenticationError(
                     "The browser window was closed too early. Run --login again and leave it open."
                 )
-        elif is_showing_sign_in(session, selectors):
-            sign_in_interactive(session, settings, selectors)
+        else:
+            _login_in_terminal(page, settings, selectors)
 
         page.open(allow_sign_in=False)
         _last_login(settings).write_text(now_utc().isoformat(), encoding="utf-8")
     print("\nOK: signed in, and the Manage Products page opens.")
+
+
+def _login_in_terminal(page: ProductsPage, settings: Settings, selectors: Selectors) -> None:
+    """Sign in without a window.  The form is filled in once at most."""
+    session = page.session
+    if not is_showing_sign_in(session, selectors):
+        page.goto()  # on a slow server Amazon may send us to sign-in only later
+    if not is_showing_sign_in(session, selectors):
+        return
+    logger.info("Signing in; a code may be asked for here")
+    sign_in_interactive(session, settings, selectors)
+    if is_showing_sign_in(session, selectors):
+        details = session.capture_failure("signin-unfinished")
+        raise AuthenticationError(
+            f"Amazon did not finish the sign-in. It stopped at '{details.get('title', '?')}' "
+            f"({details.get('url', '?')}). The picture shows what it is asking for."
+        )
 
 
 def check_session(settings: Settings, *, headless: bool | None = None) -> str:
