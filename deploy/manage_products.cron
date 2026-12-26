@@ -1,0 +1,9 @@
+# Example schedule: every day at 9 AM India time. Not installed automatically.
+# Add ONE of these with `crontab -e`, with the real folder. cron uses the
+# server's timezone: check it with `timedatectl`.
+
+# Server on UTC
+30 3 * * * cd /data/cron/manage_product_cron && .venv/bin/python run.py >> logs/cron.log 2>&1
+
+# Server on India time
+# 0 9 * * * cd /data/cron/manage_product_cron && .venv/bin/python run.py >> logs/cron.log 2>&1

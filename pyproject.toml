@@ -1,0 +1,23 @@
+[project]
+name = "manage-product-cron"
+version = "0.1.0"
+description = "Reads the Seller Central Manage Products list with Playwright"
+requires-python = ">=3.11"
+dependencies = [
+    "mysql-connector-python>=9.0.0",
+    "playwright==1.64.0",
+    "python-dotenv>=1.0.1",
+    "sqlalchemy>=2.0.30",
+]
+
+[dependency-groups]
+dev = ["pytest>=8.2.0", "pytest-xdist>=3.6.0"]
+
+[tool.uv]
+# An application run from its directory, not a package to build.
+package = false
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+pythonpath = ["."]
+addopts = "-q --strict-markers"
