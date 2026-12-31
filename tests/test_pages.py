@@ -54,6 +54,8 @@ class Fake:
     def __init__(self):
         self.skus = ["A", "P", "C"]
         self.children = {"P": ["P1", "P2", "P3"]}
+        self.child_failures = 0  # how many requests for variations answer with an error
+        self.child_sizes = []
         self.extra = 0  # how many more products Amazon claims to have
         self.fees_fail = False
         self.groups = {"Active": ["A", "P1", "P2"], "Inactive": ["C"]}
@@ -88,6 +90,10 @@ class Fake:
                 parent = base64.b64decode(variables["parentRecords"][0]).decode()
                 skus = self.children[parent]
                 self.loads.append((parent, start))
+                self.child_sizes.append((start, size))
+                if self.child_failures:
+                    self.child_failures -= 1
+                    return route.fulfill(json={"errors": [{"message": "Timed out"}], "data": None})
                 return route.fulfill(json={"data": {"listingsV2": {
                     "listings": [make_listing(s) for s in skus[start:start + size]],
                     "count": len(skus) + self.extra}}})
@@ -217,6 +223,24 @@ def test_products_are_kept_when_fees_fail(amazon, settings):
 def test_a_failed_request_is_retried(amazon, settings):
     amazon.failures = {2: 2}
     assert len(read_csv(commands.dry_run(settings))) == 6
+
+
+def test_failed_variations_are_asked_for_in_smaller_parts(amazon, settings, monkeypatch):
+    monkeypatch.setattr("app.main.PAGE_SIZE", 4)
+    monkeypatch.setattr("app.main.MIN_PAGE_SIZE", 1)
+    amazon.children["P"] = [f"P{n}" for n in range(1, 8)]
+    amazon.child_failures = 4
+    rows = read_csv(commands.dry_run(settings))
+    assert [r["sku"] for r in rows if r["parent_sku"]] == amazon.children["P"]
+    assert amazon.child_sizes[:5] == [(0, 4), (0, 2), (0, 1), (0, 1), (0, 1)]
+    assert amazon.child_sizes[5:] == [(n, 1) for n in range(1, 7)]
+
+
+def test_variations_that_keep_failing_write_no_file(amazon, settings):
+    amazon.child_failures = 5
+    with pytest.raises(NavigationError, match="status 200: Timed out"):
+        commands.dry_run(settings)
+    assert not list(settings.output_dir.iterdir())
 
 
 def test_a_request_that_keeps_failing_writes_no_file(amazon, settings):

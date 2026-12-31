@@ -66,6 +66,7 @@ WHERE snapshot_date = (SELECT MAX(snapshot_date) FROM manage_products)
 - `app/products_page.py` opens the page with the saved sign-in.
 - `app/feed.py` repeats the page's own list request (`/myinventory/gql`,
   `listingsV2`), 100 products at a time, then asks for each parent's variations.
+  A failed request for variations is tried up to 5 times, for fewer products each time.
 - `app/processor.py` holds the columns and where each comes from.
 - `app/database.py` saves everything in one transaction.
 - The list and every parent are checked against Amazon's own totals. If anything

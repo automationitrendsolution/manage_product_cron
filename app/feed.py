@@ -198,6 +198,14 @@ def _unpack(body: Any, status: int | None) -> tuple[list[dict[str, Any]], int]:
             raise TypeError
     except (KeyError, TypeError, ValueError) as exc:
         raise NavigationError(
-            f"Amazon answered the product list with an error (status {status})."
+            f"Amazon answered the product list with an error (status {status}{_reason(body)})."
         ) from exc
     return listings, total
+
+
+def _reason(body: Any) -> str:
+    """What Amazon itself says went wrong, if it does."""
+    try:
+        return ": " + " ".join(str(body["errors"][0]["message"]).split())[:200]
+    except (KeyError, IndexError, TypeError):
+        return ""

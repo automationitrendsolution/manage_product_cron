@@ -36,6 +36,10 @@ PAGE_SIZE = 100
 #: A failed request is tried again, after a pause, from a freshly opened page.
 ASK_ATTEMPTS = 3
 RETRY_PAUSE_MS = 5_000
+#: Requests inside parents with hundreds of variations fail more often (seen every
+#: night on the server), so they get more tries, each for half as many products.
+VARIATION_ATTEMPTS = 5
+MIN_PAGE_SIZE = 25
 #: Fees asked for at a time, as the page does; 100 is refused.
 FEE_BATCH = 20
 #: After this many failed batches in a row, the other fees are left blank.
@@ -212,41 +216,49 @@ class _Reader:
     ) -> tuple[int, bool]:
         """Fill ``products`` with one list.  Returns Amazon's total and if all was read."""
         what = f"variations of {parent}" if parent else f"{group} products" if group else "products"
-        index, total = 0, 1
-        while index * PAGE_SIZE < total:
+        start, size, index, total = 0, PAGE_SIZE, 0, 1
+        while start < total:
             if max_pages is not None and index >= max_pages:
                 return total, False
-            rows, total = self._ask(index * PAGE_SIZE, parent, group)
+            rows, total, size = self._ask(what, start, size, parent, group)
             if not rows and total:
                 raise IncompleteDataError(f"Amazon says there are {total} {what} but sent none "
                                           f"after {len(products)}. Nothing was saved.")
             products.update((row["sku"], row) for row in rows)
+            start += size
             index += 1
             if parent is None and total and (index % 5 == 0 or index * PAGE_SIZE >= total):
                 logger.info("Page %d of %d: %d products so far", index, -(-total // PAGE_SIZE),
                             len(products))
         if len(products) < total:
             # The list moves when a product is added meanwhile; the newest come first.
-            rows, total = self._ask(0, parent, group)
+            rows, total, _ = self._ask(what, 0, size, parent, group)
             products.update((row["sku"], row) for row in rows)
         if len(products) < total:
             raise IncompleteDataError(f"Amazon says there are {total} {what} but only "
                                       f"{len(products)} were read. Nothing was saved.")
         return total, True
 
-    def _ask(self, start: int, parent: str | None, group: str | None = None) -> tuple[list[Row], int]:
-        for attempt in range(1, ASK_ATTEMPTS + 1):
+    def _ask(self, what: str, start: int, size: int, parent: str | None,
+             group: str | None) -> tuple[list[Row], int, int]:
+        """The products from ``start``, Amazon's total, and how many were asked for."""
+        attempts = VARIATION_ATTEMPTS if parent else ASK_ATTEMPTS
+        for attempt in range(1, attempts + 1):
             try:
                 if self.original is None:
                     self.listener.clear()
                     self.page.open()
                     self.original = self.listener.wait_for_list()
-                listings, total = self.listener.ask(self.original, start, PAGE_SIZE, parent, group)
-                return [to_row(listing) for listing in listings], total
+                listings, total = self.listener.ask(self.original, start, size, parent, group)
+                return [to_row(listing) for listing in listings], total, size
             except ManageProductsError as exc:
-                if not exc.transient or attempt == ASK_ATTEMPTS:
+                if not exc.transient or attempt == attempts:
                     raise
-                logger.warning("That did not work, opening the page again: %s", exc)
+                logger.warning("Try %d of %d failed for %s (%d from position %d), opening the "
+                               "page again: %s", attempt, attempts, what, size, start,
+                               str(exc).splitlines()[0])
+                if parent and size // 2 >= MIN_PAGE_SIZE:
+                    size //= 2
                 self.original = None
                 self.page.page.wait_for_timeout(RETRY_PAUSE_MS)
         raise AssertionError("unreachable")
