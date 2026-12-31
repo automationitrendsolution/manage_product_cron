@@ -51,31 +51,33 @@ def run(
     try:
         repository.prepare()  # before the browser: a bad login should fail fast
         logger.info("Step 2 of 3: Read the products from Amazon")
-        rows, _ = read_products(settings, headless=headless)
+        rows, _, missing = read_products(settings, headless=headless)
         logger.info("Step 3 of 3: Save to the database")
         now = now_utc()
         day = now.astimezone(IST).date()
-        replaced = repository.save(
-            rows, day=day, account=settings.account_name or "",
-            marketplace=settings.account_marketplace,
-            now=now.replace(tzinfo=None, microsecond=0),
-        )
+        key = {"day": day, "account": settings.account_name or "",
+               "marketplace": settings.account_marketplace}
+        lines = [*_describe(rows), *(("Missing", text) for text in missing)]
+        if missing and repository.count_grouped(**key) > _count_grouped(rows):
+            logger.warning("An earlier run that day is more complete, so it is kept")
+            return [*lines, ("Database", f"Not changed: the more complete rows for {day} are kept")]
+        replaced = repository.save(rows, **key, now=now.replace(tzinfo=None, microsecond=0))
     finally:
         repository.dispose()
     text = f"Saved {len(rows)} rows for {day}"
     if replaced:
         text += f", replacing {replaced} from an earlier run that day"
-    return [*_describe(rows), ("Database", text)]
+    return [*lines, ("Database", text)]
 
 
 def dry_run(
     settings: Settings, *, headless: bool | None = None, max_pages: int | None = None
 ) -> list[tuple[str, str]]:
     """Read the products into a CSV.  Never opens the database."""
-    rows, complete = read_products(settings, headless=headless, max_pages=max_pages)
+    rows, complete, missing = read_products(settings, headless=headless, max_pages=max_pages)
     path = settings.output_dir / f"{file_stamp()}_products.csv"
     _write_csv(path, rows)
-    lines = _describe(rows)
+    lines = [*_describe(rows), *(("Missing", text) for text in missing)]
     if not complete:
         lines.append(("Note", f"Only the first {max_pages} page(s) were read, as asked"))
     return [*lines, ("Database", "Not changed: this was only a test"), ("File", str(path))]
@@ -83,8 +85,9 @@ def dry_run(
 
 def read_products(
     settings: Settings, *, headless: bool | None = None, max_pages: int | None = None
-) -> tuple[list[Row], bool]:
-    """Every product with its variations, and whether the whole list was read."""
+) -> tuple[list[Row], bool, list[str]]:
+    """Every product with its variations, whether the whole list was read, and
+    which extra details could not be read."""
     with BrowserSession(settings, headless=headless) as session:
         page = ProductsPage(session, settings, Selectors(settings.selectors_file))
         return _Reader(page, FeedListener(session.page)).read(max_pages)
@@ -97,8 +100,9 @@ class _Reader:
         self.page = page
         self.listener = listener
         self.original: Request | None = None
+        self.missing: list[str] = []
 
-    def read(self, max_pages: int | None) -> tuple[list[Row], bool]:
+    def read(self, max_pages: int | None) -> tuple[list[Row], bool, list[str]]:
         """
         Raises:
             IncompleteDataError: Fewer products were read than Amazon says there are.
@@ -119,13 +123,24 @@ class _Reader:
             if number % 20 == 0 or number == len(parents):
                 logger.info("Parent %d of %d: %d products so far", number, len(parents),
                             len(products))
-        if complete:
-            self._add_groups(products)
-        self._add_fees(list(products.values()))
-        return list(products.values()), complete
+        try:
+            if complete:
+                self._add_groups(products)
+            self._add_fees(list(products.values()))
+        except AuthenticationError as exc:
+            # Every product is read by now; only the extra details are lost.
+            logger.warning("Amazon ended the sign-in; keeping the products already read: %s", exc)
+            self.missing.append("Amazon ended the sign-in, so listing_group is blank for some "
+                                "products and there are no fees. Before the next run, sign in "
+                                "with: uv run python run.py --login")
+        return list(products.values()), complete, self.missing
 
     def _add_groups(self, products: dict[str, Row]) -> None:
-        """Mark what Amazon counts as Active and Inactive."""
+        """Mark what Amazon counts as Active and Inactive.  A failure leaves it blank.
+
+        Raises:
+            AuthenticationError: Amazon ended the sign-in; asking for more is pointless.
+        """
         for group in GROUPS:
             logger.info("Reading which products Amazon counts as %s", group)
             found: dict[str, Row] = {}
@@ -138,8 +153,19 @@ class _Reader:
                     if attempt == 2:
                         logger.warning("listing_group is blank for a few products: %s",
                                        str(exc).replace(" Nothing was saved.", ""))
-            for sku in found.keys() & products.keys():
-                products[sku][GROUP_COLUMN] = group
+                except AuthenticationError:
+                    self._mark(products, found, group)
+                    raise
+                except ManageProductsError as exc:
+                    logger.warning("Could not read all %s products: %s", group, exc)
+                    self.missing.append(f"listing_group is blank for some {group} products")
+                    break
+            self._mark(products, found, group)
+
+    @staticmethod
+    def _mark(products: dict[str, Row], found: dict[str, Row], group: str) -> None:
+        for sku in found.keys() & products.keys():
+            products[sku][GROUP_COLUMN] = group
 
     def _add_fees(self, rows: list[Row]) -> None:
         """Estimated fees.  A failure leaves them blank: it is no reason to lose the day."""
@@ -224,6 +250,10 @@ class _Reader:
                 self.original = None
                 self.page.page.wait_for_timeout(RETRY_PAUSE_MS)
         raise AssertionError("unreachable")
+
+
+def _count_grouped(rows: list[Row]) -> int:
+    return sum(row[GROUP_COLUMN] is not None for row in rows)
 
 
 def _describe(rows: list[Row]) -> list[tuple[str, str]]:

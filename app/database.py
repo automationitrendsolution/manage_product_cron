@@ -13,7 +13,7 @@ from typing import Any
 
 from sqlalchemy import (
     BigInteger, Boolean, Column, Date, DateTime, Integer, MetaData, Numeric, String, Table,
-    UniqueConstraint, create_engine, inspect,
+    UniqueConstraint, create_engine, func, inspect, select,
 )
 from sqlalchemy.dialects import mysql
 from sqlalchemy.engine import Engine
@@ -22,7 +22,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from .config import DEFAULT_TABLE, DatabaseConfig
 from .exceptions import DatabaseError
 from .logging_config import get_logger
-from .processor import ALL_COLUMNS
+from .processor import ALL_COLUMNS, GROUP_COLUMN
 
 logger = get_logger("database")
 
@@ -95,6 +95,18 @@ class ProductRepository:
                 f"Table {self.table.name} exists but has no column(s) {', '.join(missing)}. "
                 "Nothing was changed; check DB_TABLE in .env."
             )
+
+    def count_grouped(self, *, day: date, account: str, marketplace: str) -> int:
+        """How many of ``day``'s saved rows have a listing group."""
+        columns = self.table.c
+        query = select(func.count(columns[GROUP_COLUMN])).where(
+            columns.snapshot_date == day, columns.account == account,
+            columns.marketplace == marketplace)
+        try:
+            with self.engine.connect() as connection:
+                return connection.execute(query).scalar_one()
+        except SQLAlchemyError as exc:
+            raise _error("Could not read the rows saved earlier", exc) from exc
 
     def save(self, rows: Sequence[dict[str, Any]], *, day: date, account: str, marketplace: str,
              now: datetime) -> int:

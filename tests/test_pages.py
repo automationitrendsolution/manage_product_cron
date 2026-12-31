@@ -58,7 +58,10 @@ class Fake:
         self.fees_fail = False
         self.groups = {"Active": ["A", "P1", "P2"], "Inactive": ["C"]}
         self.group_extra = 0
+        self.group_status = {}  # group -> the error it answers with after its first page
+        self.sign_out = False  # that error also ends the session
         self.html = PAGE
+        self.sign_out_on_failure = False
         self.failures = {}  # position -> how many times it answers with an error
         self.loads = []
         self.pages = {}
@@ -91,6 +94,10 @@ class Fake:
             status = [f["values"] for f in variables.get("multiSelectFilters", [])
                       if f["key"] == "LISTING_STATUS"]
             if status:
+                if start and status[0][0] in self.group_status:
+                    if self.sign_out:
+                        self.html = SIGN_IN
+                    return route.fulfill(status=self.group_status[status[0][0]], body="{}")
                 skus = self.groups[status[0][0]]
                 return route.fulfill(json={"data": {"listingsV2": {
                     "listings": [make_listing(s) for s in skus[start:start + size]],
@@ -100,6 +107,8 @@ class Fake:
             self.loads.append(start)
             if self.failures.get(start, 0):
                 self.failures[start] -= 1
+                if self.sign_out_on_failure:
+                    self.html = SIGN_IN
                 return route.fulfill(status=500, body="{}")
             return route.fulfill(json=self._list(self.skus[start:start + size]))
         if parts.path == "/picked":
@@ -154,6 +163,49 @@ def test_products_are_kept_when_a_group_shifts(amazon, settings):
     amazon.group_extra = 1
     lines = dict(commands.dry_run(settings))
     assert lines["On page"] == "4 (3 Active + 1 Inactive)" and lines["Products"].startswith("6,")
+
+
+def test_products_are_kept_when_amazon_signs_out_after_reading_them(amazon, settings):
+    amazon.groups["Inactive"] = ["C", "P", "P3"]
+    amazon.group_status, amazon.sign_out = {"Inactive": 403}, True
+    lines = commands.dry_run(settings)
+    rows = read_csv(lines)
+    assert [r["listing_group"] for r in rows] == ["Active", "Inactive", "Inactive", "Active", "Active", ""]
+    assert not any(r["estimated_total_fees"] for r in rows)
+    assert "--login" in dict(lines)["Missing"]
+
+
+def test_a_group_that_keeps_failing_still_leaves_fees(amazon, settings):
+    amazon.group_status = {"Active": 500}
+    lines = commands.dry_run(settings)
+    assert [r["listing_group"] for r in read_csv(lines)] == ["Active", "", "Inactive", "Active", "", ""]
+    assert "Active" in dict(lines)["Missing"] and dict(lines)["Fees"].startswith("5 products")
+
+
+def test_a_sign_out_before_all_products_are_read_still_fails(amazon, settings):
+    amazon.failures = {2: 1}
+    amazon.sign_out_on_failure = True
+    with pytest.raises(AuthenticationError):
+        commands.dry_run(settings)
+    assert not list(settings.output_dir.iterdir())
+
+
+@pytest.mark.parametrize("complete_first", [True, False])
+def test_a_partial_run_never_replaces_a_more_complete_one(
+        amazon, settings, tmp_path, monkeypatch, complete_first):
+    for key in ("DB_HOST", "DB_NAME", "DB_USER", "DB_PASSWORD"):
+        monkeypatch.setenv(key, "x")
+    engine = create_engine(f"sqlite:///{tmp_path / 'test.db'}")
+    monkeypatch.setattr(ProductRepository, "connect", lambda config: ProductRepository(engine))
+    if complete_first:
+        assert run.main([]) == 0
+    amazon.group_status, amazon.sign_out = {"Active": 403}, True
+    assert run.main([]) == 0
+    with engine.connect() as connection:
+        found = connection.execute(text(
+            "SELECT COUNT(*), COUNT(listing_group), COUNT(estimated_total_fees) FROM manage_products")).one()
+    engine.dispose()
+    assert tuple(found) == ((6, 4, 5) if complete_first else (6, 2, 0))
 
 
 def test_products_are_kept_when_fees_fail(amazon, settings):
